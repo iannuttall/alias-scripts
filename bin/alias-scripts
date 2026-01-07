@@ -1,0 +1,886 @@
+#!/usr/bin/env node
+"use strict";
+
+const fs = require("fs");
+const path = require("path");
+const os = require("os");
+const { spawnSync } = require("child_process");
+
+const ROOT_DIR = path.resolve(__dirname, "..");
+const PKG = readPackage(ROOT_DIR);
+const VERSION = PKG.version || "0.0.0";
+
+const args = process.argv.slice(2);
+const parsed = parseArgs(args);
+const cmd = normalizeCommand(parsed.command);
+const options = parsed.options;
+
+if (cmd === "help") {
+  printHelp();
+  process.exit(0);
+}
+
+if (cmd === "version") {
+  console.log(VERSION);
+  process.exit(0);
+}
+
+const shellInfo = resolveShell(options.shell);
+if (!shellInfo) {
+  console.error("Unable to detect shell. Use --shell zsh|bash|fish.");
+  process.exit(1);
+}
+
+const outDir = expandHome(options.out);
+const backupRoot = expandHome(options.backupDir);
+const rcFiles = options.rcFiles.map(expandHome);
+
+if (cmd === "list") {
+  const aliases = getAliases(shellInfo);
+  const filtered = filterAliases(aliases, options.include, options.exclude);
+  if (options.json) {
+    console.log(JSON.stringify(filtered, null, 2));
+  } else {
+    filtered.forEach((a) => {
+      console.log(`${a.name}\t${a.body}`);
+    });
+  }
+  process.exit(0);
+}
+
+if (cmd === "report") {
+  const aliases = getAliases(shellInfo);
+  const filtered = filterAliases(aliases, options.include, options.exclude);
+  const shellPath = getShellPath(shellInfo);
+  const conflicts = findConflicts(filtered, shellPath, outDir);
+  const report = {
+    shell: shellInfo.name,
+    shellCommand: shellInfo.cmd,
+    aliasCount: filtered.length,
+    outDir,
+    path: shellPath,
+    conflicts
+  };
+  if (options.json) {
+    console.log(JSON.stringify(report, null, 2));
+  } else {
+    console.log(`Shell: ${report.shell}`);
+    console.log(`Shell command: ${report.shellCommand}`);
+    console.log(`Aliases: ${report.aliasCount}`);
+    console.log(`Output dir: ${report.outDir}`);
+    console.log(`PATH: ${report.path}`);
+    if (conflicts.length) {
+      console.log("Conflicts:");
+      conflicts.forEach((c) => {
+        console.log(`- ${c.name} -> ${c.path}`);
+      });
+    }
+  }
+  process.exit(0);
+}
+
+if (cmd === "clean") {
+  const result = cleanGenerated(outDir, options);
+  if (options.json) {
+    console.log(JSON.stringify(result, null, 2));
+  } else {
+    console.log(`Removed ${result.removed} scripts in ${outDir}`);
+    if (result.skipped) {
+      console.log(`Skipped ${result.skipped} files`);
+    }
+  }
+  process.exit(0);
+}
+
+if (cmd === "generate") {
+  const aliases = getAliases(shellInfo);
+  const filtered = filterAliases(aliases, options.include, options.exclude);
+  const shellPath = getShellPath(shellInfo);
+  const result = generateScripts(
+    filtered,
+    shellInfo,
+    outDir,
+    shellPath,
+    backupRoot,
+    rcFiles,
+    options
+  );
+  if (options.json) {
+    console.log(JSON.stringify(result, null, 2));
+  } else {
+    console.log(`Generated ${result.created} scripts in ${outDir}`);
+    if (result.backedUp) {
+      console.log(`Backed up ${result.backedUp} files (${result.backupId})`);
+    }
+    if (result.aliasesDisabled) {
+      console.log(`Disabled ${result.aliasesDisabled} aliases`);
+    }
+    if (result.skipped) {
+      console.log(`Skipped ${result.skipped} aliases`);
+    }
+    if (result.conflicts) {
+      console.log(`Conflicts ${result.conflicts}`);
+    }
+  }
+  process.exit(0);
+}
+
+if (cmd === "backups") {
+  const backups = listBackups(backupRoot);
+  if (options.json) {
+    console.log(JSON.stringify(backups, null, 2));
+  } else {
+    if (!backups.length) {
+      console.log("No backups found.");
+      process.exit(0);
+    }
+    backups.forEach((b) => {
+      console.log(`${b.id}\t${b.createdAt}\t${b.count} files\t${b.outDir}`);
+    });
+  }
+  process.exit(0);
+}
+
+if (cmd === "restore") {
+  const backups = listBackups(backupRoot);
+  const chosen = selectBackup(backups, options.id);
+  if (!chosen) {
+    if (options.id) {
+      console.error(`Backup id not found: ${options.id}`);
+      if (backups.length) {
+        console.error("Available backups:");
+        backups.forEach((b) => {
+          console.error(`- ${b.id}`);
+        });
+      }
+    } else {
+      console.error("No backups found to restore.");
+    }
+    process.exit(1);
+  }
+  const targetOut = options.outProvided ? outDir : chosen.outDir;
+  const result = restoreBackup(chosen, targetOut, options);
+  if (options.json) {
+    console.log(JSON.stringify(result, null, 2));
+  } else {
+    console.log(`Restored ${result.restored} files to ${targetOut}`);
+    if (result.skipped) {
+      console.log(`Skipped ${result.skipped} files`);
+    }
+    if (result.missing) {
+      console.log(`Missing ${result.missing} backup files`);
+    }
+  }
+  process.exit(0);
+}
+
+console.error(`Unknown command: ${cmd}`);
+process.exit(1);
+
+function printHelp() {
+  const text = `alias-scripts ${VERSION}
+
+Usage:
+  alias-scripts [command] [options]
+
+Commands:
+  generate        Export aliases as scripts (default)
+  list            List aliases from your shell
+  report          Show shell, PATH, alias count, and conflicts
+  backups         List available backups
+  restore         Restore files from a backup
+  clean           Remove generated scripts from output dir
+  help            Show help
+  version         Print version
+
+Options:
+  --shell <name>  zsh | bash | fish | auto (default: auto)
+  --out <dir>     Output directory (default: ~/.local/bin)
+  --include <p>   Include patterns (comma-separated, supports *)
+  --exclude <p>   Exclude patterns (comma-separated, supports *)
+  --allow-shadow  Allow shadowing existing commands
+  --force         Overwrite existing files in output dir
+  --backup-dir <dir>  Backup root dir (default: ~/.config/alias-scripts/backups)
+  --disable-aliases   Comment out aliases in your shell rc file
+  --rc <path>         Rc file(s) to edit (comma-separated, default per shell)
+  --id <id>       Backup id for restore
+  --dry-run       Show what would be written
+  --json          JSON output
+
+Examples:
+  alias-scripts
+  alias-scripts generate --out ~/.local/bin
+  alias-scripts list --shell zsh
+  alias-scripts report --json
+  alias-scripts backups
+  alias-scripts restore
+  alias-scripts clean
+`;
+  console.log(text);
+}
+
+function parseArgs(argv) {
+  const options = {
+    shell: "auto",
+    out: "~/.local/bin",
+    outProvided: false,
+    backupDir: "~/.config/alias-scripts/backups",
+    id: null,
+    disableAliases: false,
+    rcFiles: [],
+    include: [],
+    exclude: [],
+    allowShadow: false,
+    force: false,
+    dryRun: false,
+    json: false
+  };
+  let command = null;
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (!command && !arg.startsWith("-")) {
+      command = arg;
+      continue;
+    }
+
+    switch (arg) {
+      case "-h":
+      case "--help":
+        return { command: "help", options };
+      case "-v":
+      case "--version":
+        return { command: "version", options };
+      case "--shell":
+        options.shell = argv[++i] || "auto";
+        break;
+      case "--out":
+        options.out = argv[++i] || options.out;
+        options.outProvided = true;
+        break;
+      case "--backup-dir":
+        options.backupDir = argv[++i] || options.backupDir;
+        break;
+      case "--disable-aliases":
+      case "--remove-aliases":
+        options.disableAliases = true;
+        break;
+      case "--rc":
+        options.rcFiles.push(...splitList(argv[++i]));
+        break;
+      case "--id":
+        options.id = argv[++i] || null;
+        break;
+      case "--include":
+        options.include.push(...splitList(argv[++i]));
+        break;
+      case "--exclude":
+        options.exclude.push(...splitList(argv[++i]));
+        break;
+      case "--allow-shadow":
+        options.allowShadow = true;
+        break;
+      case "--force":
+        options.force = true;
+        break;
+      case "--dry-run":
+        options.dryRun = true;
+        break;
+      case "--json":
+        options.json = true;
+        break;
+      default:
+        console.error(`Unknown option: ${arg}`);
+        process.exit(1);
+    }
+  }
+
+  if (!command) command = "generate";
+  return { command, options };
+}
+
+function normalizeCommand(command) {
+  if (!command) return "generate";
+  const map = {
+    sync: "generate",
+    export: "generate",
+    gen: "generate",
+    rm: "clean",
+    remove: "clean",
+    ls: "list",
+    info: "report",
+    backup: "backups"
+  };
+  return map[command] || command;
+}
+
+function resolveShell(shellOption) {
+  if (shellOption && shellOption !== "auto") {
+    return shellFromOption(shellOption);
+  }
+
+  const envShell = process.env.SHELL || "";
+  const envName = path.basename(envShell);
+  if (isSupportedShell(envName)) {
+    return { name: envName, cmd: envShell || envName };
+  }
+
+  if (process.env.ZSH_VERSION) return shellFromOption("zsh");
+  if (process.env.BASH_VERSION) return shellFromOption("bash");
+  if (process.env.FISH_VERSION) return shellFromOption("fish");
+
+  return null;
+}
+
+function shellFromOption(value) {
+  const name = path.basename(value);
+  if (!isSupportedShell(name)) return null;
+  const cmd = value.includes("/") ? value : name;
+  return { name, cmd };
+}
+
+function isSupportedShell(name) {
+  return name === "zsh" || name === "bash" || name === "fish";
+}
+
+function getAliases(shellInfo) {
+  if (shellInfo.name === "zsh") return getZshAliases(shellInfo.cmd);
+  if (shellInfo.name === "bash") return getBashAliases(shellInfo.cmd);
+  if (shellInfo.name === "fish") return getFishAliases(shellInfo.cmd);
+  return [];
+}
+
+function getZshAliases(shellCmd) {
+  const output = runShell(shellCmd, "print -rl -- ${(kv)aliases}");
+  const lines = output.split(/\r?\n/).filter((l) => l.length);
+  const aliases = [];
+  for (let i = 0; i < lines.length; i += 2) {
+    const name = lines[i];
+    const body = lines[i + 1] || "";
+    if (!name) continue;
+    aliases.push({ name, body });
+  }
+  return aliases;
+}
+
+function getBashAliases(shellCmd) {
+  const output = runShell(shellCmd, "alias -p");
+  const lines = output.split(/\r?\n/).filter((l) => l.length);
+  const aliases = [];
+  for (const line of lines) {
+    const match = line.match(/^alias\s+([^=]+)=(.*)$/);
+    if (!match) continue;
+    const name = match[1].trim();
+    const raw = match[2].trim();
+    const body = unquoteAliasValue(raw);
+    if (!name) continue;
+    aliases.push({ name, body });
+  }
+  return aliases;
+}
+
+function getFishAliases(shellCmd) {
+  const output = runShell(shellCmd, "alias");
+  const lines = output.split(/\r?\n/).filter((l) => l.length);
+  const aliases = [];
+  for (const line of lines) {
+    const match = line.match(/^alias\s+(\S+)\s+(.+)$/);
+    if (!match) continue;
+    const name = match[1].trim();
+    const raw = match[2].trim();
+    const body = unquoteAliasValue(raw);
+    if (!name) continue;
+    aliases.push({ name, body });
+  }
+  return aliases;
+}
+
+function unquoteAliasValue(value) {
+  if (value.length < 2) return value;
+  const quote = value[0];
+  const end = value[value.length - 1];
+  if ((quote === "'" || quote === '"') && end === quote) {
+    let body = value.slice(1, -1);
+    if (quote === "'") {
+      body = body.split("'\\''").join("'");
+    } else if (quote === '"') {
+      body = body.replace(/\\"/g, '"').replace(/\\\\/g, "\\");
+    }
+    return body;
+  }
+  return value;
+}
+
+function filterAliases(aliases, include, exclude) {
+  let result = aliases.slice();
+  if (include.length) {
+    result = result.filter((a) => include.some((p) => matchPattern(a.name, p)));
+  }
+  if (exclude.length) {
+    result = result.filter((a) => !exclude.some((p) => matchPattern(a.name, p)));
+  }
+  return result.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+function matchPattern(name, pattern) {
+  if (!pattern) return false;
+  const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&");
+  const regex = new RegExp(`^${escaped.replace(/\*/g, ".*").replace(/\?/g, ".")}$`);
+  return regex.test(name);
+}
+
+function generateScripts(aliases, shellInfo, outDir, shellPath, backupRoot, rcFiles, options) {
+  const result = {
+    created: 0,
+    skipped: 0,
+    conflicts: 0,
+    backedUp: 0,
+    backupId: null,
+    aliasesDisabled: 0,
+    rcFilesUpdated: 0,
+    items: []
+  };
+  let backupSession = null;
+  const disableNames = [];
+
+  if (!options.dryRun) {
+    fs.mkdirSync(outDir, { recursive: true });
+  }
+
+  if (options.disableAliases) {
+    backupSession = ensureBackupSession(backupSession, backupRoot, shellInfo, outDir, options);
+  }
+
+  for (const alias of aliases) {
+    const conflictPath = findExecutableInPath(alias.name, shellPath);
+    if (conflictPath && !options.allowShadow) {
+      result.conflicts += 1;
+      result.skipped += 1;
+      result.items.push({ name: alias.name, status: "conflict", path: conflictPath });
+      continue;
+    }
+
+    const target = path.join(outDir, alias.name);
+    if (fs.existsSync(target) && !options.force) {
+      result.skipped += 1;
+      if (isGeneratedScript(target)) {
+        disableNames.push(alias.name);
+      }
+      result.items.push({ name: alias.name, status: "exists", path: target });
+      continue;
+    }
+
+    let backedUp = false;
+    if (fs.existsSync(target) && options.force) {
+      backupSession = ensureBackupSession(backupSession, backupRoot, shellInfo, outDir, options);
+      const backupItem = backupFile(target, alias.name, "script", backupSession, options);
+      if (backupItem) {
+        result.backedUp += 1;
+        backedUp = true;
+      }
+    }
+
+    const script = buildScript(alias, shellInfo);
+    if (!options.dryRun) {
+      fs.writeFileSync(target, script, { mode: 0o755 });
+    }
+
+    result.created += 1;
+    disableNames.push(alias.name);
+    result.items.push({
+      name: alias.name,
+      status: "created",
+      path: target,
+      backedUp
+    });
+  }
+
+  if (options.disableAliases && disableNames.length) {
+    const disabled = disableAliases(
+      shellInfo,
+      disableNames,
+      rcFiles,
+      backupSession,
+      backupRoot,
+      outDir,
+      options
+    );
+    result.aliasesDisabled = disabled.disabled;
+    result.rcFilesUpdated = disabled.filesUpdated;
+  }
+
+  if (backupSession && !options.dryRun) {
+    if (backupSession.manifest.items.length) {
+      finalizeBackupSession(backupSession);
+      result.backupId = backupSession.id;
+    }
+  } else if (backupSession && backupSession.manifest.items.length) {
+    result.backupId = backupSession.id;
+  }
+
+  return result;
+}
+
+function buildScript(alias, shellInfo) {
+  const shellName = shellInfo.name;
+  const body = alias.body || "";
+  const quoted = shellQuote(body);
+  if (shellName === "fish") {
+    return `#!/usr/bin/env fish\n# alias-scripts: generated\n# alias: ${alias.name}\nexec fish -c ${quoted} -- $argv\n`;
+  }
+  return `#!/usr/bin/env ${shellName}\n# alias-scripts: generated\n# alias: ${alias.name}\nexec ${shellName} -c ${quoted} -- "$@"\n`;
+}
+
+function cleanGenerated(outDir, options) {
+  let removed = 0;
+  let skipped = 0;
+
+  if (!fs.existsSync(outDir)) {
+    return { removed, skipped };
+  }
+
+  const entries = fs.readdirSync(outDir, { withFileTypes: true });
+  for (const entry of entries) {
+    if (!entry.isFile()) continue;
+    const full = path.join(outDir, entry.name);
+    const content = safeReadFile(full);
+    if (!content.includes("alias-scripts: generated")) {
+      skipped += 1;
+      continue;
+    }
+    if (!options.dryRun) {
+      fs.unlinkSync(full);
+    }
+    removed += 1;
+  }
+
+  return { removed, skipped };
+}
+
+function isGeneratedScript(filePath) {
+  const content = safeReadFile(filePath);
+  return content.includes("alias-scripts: generated");
+}
+
+function disableAliases(shellInfo, aliasNames, rcFiles, backupSession, backupRoot, outDir, options) {
+  const files = rcFiles.length ? rcFiles : defaultRcFiles(shellInfo.name);
+  const aliasSet = new Set(aliasNames);
+  let disabled = 0;
+  let filesUpdated = 0;
+
+  for (const file of files) {
+    if (!file || !fs.existsSync(file)) continue;
+    const original = safeReadFile(file);
+    const result = commentOutAliases(original, aliasSet, shellInfo.name);
+    if (result.count === 0) continue;
+
+    backupSession = ensureBackupSession(backupSession, backupRoot, shellInfo, outDir, options);
+    const backupName = buildRcBackupName(file);
+    backupFile(file, backupName, "rc", backupSession, options);
+
+    if (!options.dryRun) {
+      fs.writeFileSync(file, result.content, "utf8");
+    }
+
+    disabled += result.count;
+    filesUpdated += 1;
+  }
+
+  return { disabled, filesUpdated };
+}
+
+function commentOutAliases(content, aliasSet, shellName) {
+  const lines = content.split(/\r?\n/);
+  const hasTrailingNewline = content.endsWith("\n");
+  let count = 0;
+  const out = lines.map((line) => {
+    if (!line.trim()) return line;
+    if (line.includes("alias-scripts: disabled")) return line;
+    const name = extractAliasName(line, shellName);
+    if (name && aliasSet.has(name)) {
+      count += 1;
+      return `# alias-scripts: disabled ${line}`;
+    }
+    return line;
+  });
+
+  let joined = out.join("\n");
+  if (hasTrailingNewline && !joined.endsWith("\n")) joined += "\n";
+  return { content: joined, count };
+}
+
+function extractAliasName(line, shellName) {
+  if (!line.trim().startsWith("alias ")) return null;
+  if (shellName === "fish") {
+    const match = line.match(/^\s*alias\s+(\S+)\s+/);
+    return match ? match[1] : null;
+  }
+  const match = line.match(/^\s*alias\s+([^\s=]+)(?:=|\s)/);
+  return match ? match[1] : null;
+}
+
+function defaultRcFiles(shellName) {
+  if (shellName === "zsh") return [path.join(os.homedir(), ".zshrc")];
+  if (shellName === "bash") return [path.join(os.homedir(), ".bashrc")];
+  if (shellName === "fish") {
+    return [path.join(os.homedir(), ".config/fish/config.fish")];
+  }
+  return [];
+}
+
+function ensureBackupSession(session, backupRoot, shellInfo, outDir, options) {
+  if (session) return session;
+  const root = expandHome(backupRoot || options.backupDir);
+  return createBackupSession(root, shellInfo, outDir, options);
+}
+
+function buildRcBackupName(filePath) {
+  const safe = filePath.replace(/[\\/]/g, "_").replace(/^\_+/, "");
+  return `rc-${safe}`;
+}
+
+function createBackupSession(backupRoot, shellInfo, outDir, options) {
+  const id = `${formatTimestamp(new Date())}-${randomId(4)}`;
+  const dir = path.join(backupRoot, id);
+  const filesDir = path.join(dir, "files");
+  const manifest = {
+    id,
+    createdAt: new Date().toISOString(),
+    shell: shellInfo.name,
+    outDir,
+    items: []
+  };
+
+  if (!options.dryRun) {
+    fs.mkdirSync(filesDir, { recursive: true });
+  }
+
+  return { id, dir, filesDir, manifest };
+}
+
+function backupFile(target, name, kind, session, options) {
+  const backupFile = path.join(session.filesDir, name);
+  const relBackup = path.join("files", name);
+  if (!options.dryRun) {
+    try {
+      fs.copyFileSync(target, backupFile);
+      const stat = fs.statSync(target);
+      session.manifest.items.push({
+        name,
+        path: target,
+        backupFile: relBackup,
+        mode: stat.mode & 0o777,
+        kind
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  session.manifest.items.push({
+    name,
+    path: target,
+    backupFile: relBackup,
+    mode: 0o755,
+    kind
+  });
+  return true;
+}
+
+function finalizeBackupSession(session) {
+  const manifestPath = path.join(session.dir, "manifest.json");
+  fs.writeFileSync(manifestPath, JSON.stringify(session.manifest, null, 2));
+}
+
+function listBackups(backupRoot) {
+  if (!fs.existsSync(backupRoot)) return [];
+  const entries = fs.readdirSync(backupRoot, { withFileTypes: true });
+  const backups = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const dir = path.join(backupRoot, entry.name);
+    const manifest = readManifest(dir);
+    if (!manifest) continue;
+    backups.push({
+      id: manifest.id || entry.name,
+      createdAt: manifest.createdAt || "",
+      outDir: manifest.outDir || "",
+      count: Array.isArray(manifest.items) ? manifest.items.length : 0,
+      dir
+    });
+  }
+  backups.sort((a, b) => (a.id < b.id ? 1 : -1));
+  return backups;
+}
+
+function selectBackup(backups, id) {
+  if (!backups.length) return null;
+  if (!id) return backups[0];
+  return backups.find((b) => b.id === id) || null;
+}
+
+function restoreBackup(backup, outDir, options) {
+  const manifest = readManifest(backup.dir);
+  if (!manifest || !Array.isArray(manifest.items)) {
+    console.error("Invalid backup manifest.");
+    process.exit(1);
+  }
+
+  if (!options.dryRun) {
+    fs.mkdirSync(outDir, { recursive: true });
+  }
+
+  let restored = 0;
+  let skipped = 0;
+  let missing = 0;
+
+  for (const item of manifest.items) {
+    const source = path.join(backup.dir, item.backupFile || "");
+    let target = item.path;
+    if (item.kind !== "rc") {
+      target = options.outProvided ? path.join(outDir, item.name) : item.path;
+    }
+
+    if (!fs.existsSync(source)) {
+      missing += 1;
+      continue;
+    }
+
+    if (fs.existsSync(target) && !options.force) {
+      skipped += 1;
+      continue;
+    }
+
+    if (!options.dryRun) {
+      fs.copyFileSync(source, target);
+      if (item.mode) {
+        fs.chmodSync(target, item.mode);
+      }
+    }
+
+    restored += 1;
+  }
+
+  return { restored, skipped, missing, backupId: backup.id };
+}
+
+function findConflicts(aliases, shellPath, outDir) {
+  const conflicts = [];
+  for (const alias of aliases) {
+    const conflictPath = findExecutableInPath(alias.name, shellPath);
+    if (!conflictPath) continue;
+    const sameDir = path.dirname(conflictPath) === outDir;
+    if (!sameDir) {
+      conflicts.push({ name: alias.name, path: conflictPath });
+    }
+  }
+  return conflicts;
+}
+
+function findExecutableInPath(name, pathValue) {
+  const paths = (pathValue || process.env.PATH || "").split(path.delimiter);
+  for (const p of paths) {
+    if (!p) continue;
+    const full = path.join(p, name);
+    if (isExecutable(full)) return full;
+  }
+  return null;
+}
+
+function isExecutable(filePath) {
+  try {
+    const stat = fs.statSync(filePath);
+    return stat.isFile() && (stat.mode & 0o111);
+  } catch {
+    return false;
+  }
+}
+
+function getShellPath(shellInfo) {
+  if (shellInfo.name === "fish") {
+    return runShell(shellInfo.cmd, "string join ':' $PATH").trim();
+  }
+  return runShell(shellInfo.cmd, "printf '%s' \"$PATH\"").trim();
+}
+
+function runShell(shellCmd, command) {
+  const result = spawnSync(shellCmd, ["-ic", command], { encoding: "utf8" });
+  if (result.error) {
+    console.error(result.error.message);
+    process.exit(1);
+  }
+  if (result.status !== 0) {
+    const err = (result.stderr || "").trim();
+    if (err) console.error(err);
+    process.exit(result.status || 1);
+  }
+  return result.stdout || "";
+}
+
+function shellQuote(value) {
+  const safe = String(value).replace(/'/g, "'\"'\"'");
+  return `'${safe}'`;
+}
+
+function splitList(value) {
+  if (!value) return [];
+  return value
+    .split(",")
+    .map((v) => v.trim())
+    .filter(Boolean);
+}
+
+function expandHome(p) {
+  if (!p) return p;
+  if (p === "~") return os.homedir();
+  if (p.startsWith("~/")) return path.join(os.homedir(), p.slice(2));
+  return p;
+}
+
+function safeReadFile(filePath) {
+  try {
+    return fs.readFileSync(filePath, "utf8");
+  } catch {
+    return "";
+  }
+}
+
+function readPackage(root) {
+  try {
+    const pkgPath = path.join(root, "package.json");
+    const raw = fs.readFileSync(pkgPath, "utf8");
+    return JSON.parse(raw);
+  } catch {
+    return {};
+  }
+}
+
+function readManifest(dir) {
+  try {
+    const raw = fs.readFileSync(path.join(dir, "manifest.json"), "utf8");
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+function formatTimestamp(date) {
+  const pad = (n) => String(n).padStart(2, "0");
+  const y = date.getFullYear();
+  const m = pad(date.getMonth() + 1);
+  const d = pad(date.getDate());
+  const h = pad(date.getHours());
+  const min = pad(date.getMinutes());
+  const s = pad(date.getSeconds());
+  return `${y}${m}${d}-${h}${min}${s}`;
+}
+
+function randomId(length) {
+  const chars = "abcdefghijklmnopqrstuvwxyz0123456789";
+  let out = "";
+  for (let i = 0; i < length; i++) {
+    out += chars[Math.floor(Math.random() * chars.length)];
+  }
+  return out;
+}

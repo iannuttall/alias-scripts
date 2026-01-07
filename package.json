@@ -1,0 +1,16 @@
+{
+  "name": "alias-scripts",
+  "version": "0.1.0",
+  "description": "Export shell aliases as executable scripts for non-interactive shells and agents.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  },
+  "bin": {
+    "alias-scripts": "bin/alias-scripts"
+  },
+  "scripts": {
+    "alias-scripts": "node ./bin/alias-scripts",
+    "start": "node ./bin/alias-scripts"
+  }
+}
