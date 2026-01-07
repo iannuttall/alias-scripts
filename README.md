@@ -2,7 +2,7 @@
 
 Turn shell aliases into real executable scripts so non-interactive shells and agents can use them.
 
-Works by reading your shell aliases and generating small wrapper scripts with the same names.
+Works by reading alias definitions from your shell rc file(s) and generating small wrapper scripts with the same names.
 
 ## Quick start (from repo)
 
@@ -35,6 +35,8 @@ Show help
 bun run alias-scripts -- --help
 ```
 
+By default, aliases are read only from the shell's rc file (`~/.zshrc`, `~/.bashrc`, or `~/.config/fish/config.fish`). Sourced files are not parsed unless you pass them via `--rc`.
+
 Generate scripts (default command)
 ```bash
 bun run alias-scripts -- generate
@@ -45,12 +47,12 @@ Choose output directory
 bun run alias-scripts -- generate --out ~/.local/bin
 ```
 
-List aliases
+List aliases (from rc file)
 ```bash
 bun run alias-scripts -- list
 ```
 
-Report shell + PATH + conflicts
+Report shell + PATH + conflicts (rc aliases only)
 ```bash
 bun run alias-scripts -- report
 ```

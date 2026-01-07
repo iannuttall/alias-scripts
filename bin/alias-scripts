@@ -36,7 +36,7 @@ const backupRoot = expandHome(options.backupDir);
 const rcFiles = options.rcFiles.map(expandHome);
 
 if (cmd === "list") {
-  const aliases = getAliases(shellInfo);
+  const aliases = getAliases(shellInfo, rcFiles);
   const filtered = filterAliases(aliases, options.include, options.exclude);
   if (options.json) {
     console.log(JSON.stringify(filtered, null, 2));
@@ -49,7 +49,7 @@ if (cmd === "list") {
 }
 
 if (cmd === "report") {
-  const aliases = getAliases(shellInfo);
+  const aliases = getAliases(shellInfo, rcFiles);
   const filtered = filterAliases(aliases, options.include, options.exclude);
   const shellPath = getShellPath(shellInfo);
   const conflicts = findConflicts(filtered, shellPath, outDir);
@@ -93,7 +93,7 @@ if (cmd === "clean") {
 }
 
 if (cmd === "generate") {
-  const aliases = getAliases(shellInfo);
+  const aliases = getAliases(shellInfo, rcFiles);
   const filtered = filterAliases(aliases, options.include, options.exclude);
   const shellPath = getShellPath(shellInfo);
   const result = generateScripts(
@@ -185,8 +185,8 @@ Usage:
 
 Commands:
   generate        Export aliases as scripts (default)
-  list            List aliases from your shell
-  report          Show shell, PATH, alias count, and conflicts
+  list            List aliases from your rc file(s)
+  report          Show shell, PATH, rc alias count, and conflicts
   backups         List available backups
   restore         Restore files from a backup
   clean           Remove generated scripts from output dir
@@ -202,7 +202,7 @@ Options:
   --force         Overwrite existing files in output dir
   --backup-dir <dir>  Backup root dir (default: ~/.config/alias-scripts/backups)
   --disable-aliases   Comment out aliases in your shell rc file
-  --rc <path>         Rc file(s) to edit (comma-separated, default per shell)
+  --rc <path>         Rc file(s) to read/edit (comma-separated, default per shell)
   --id <id>       Backup id for restore
   --dry-run       Show what would be written
   --json          JSON output
@@ -343,72 +343,187 @@ function isSupportedShell(name) {
   return name === "zsh" || name === "bash" || name === "fish";
 }
 
-function getAliases(shellInfo) {
-  if (shellInfo.name === "zsh") return getZshAliases(shellInfo.cmd);
-  if (shellInfo.name === "bash") return getBashAliases(shellInfo.cmd);
-  if (shellInfo.name === "fish") return getFishAliases(shellInfo.cmd);
-  return [];
-}
-
-function getZshAliases(shellCmd) {
-  const output = runShell(shellCmd, "print -rl -- ${(kv)aliases}");
-  const lines = output.split(/\r?\n/).filter((l) => l.length);
-  const aliases = [];
-  for (let i = 0; i < lines.length; i += 2) {
-    const name = lines[i];
-    const body = lines[i + 1] || "";
-    if (!name) continue;
-    aliases.push({ name, body });
-  }
-  return aliases;
-}
-
-function getBashAliases(shellCmd) {
-  const output = runShell(shellCmd, "alias -p");
-  const lines = output.split(/\r?\n/).filter((l) => l.length);
-  const aliases = [];
-  for (const line of lines) {
-    const match = line.match(/^alias\s+([^=]+)=(.*)$/);
-    if (!match) continue;
-    const name = match[1].trim();
-    const raw = match[2].trim();
-    const body = unquoteAliasValue(raw);
-    if (!name) continue;
-    aliases.push({ name, body });
-  }
-  return aliases;
-}
-
-function getFishAliases(shellCmd) {
-  const output = runShell(shellCmd, "alias");
-  const lines = output.split(/\r?\n/).filter((l) => l.length);
-  const aliases = [];
-  for (const line of lines) {
-    const match = line.match(/^alias\s+(\S+)\s+(.+)$/);
-    if (!match) continue;
-    const name = match[1].trim();
-    const raw = match[2].trim();
-    const body = unquoteAliasValue(raw);
-    if (!name) continue;
-    aliases.push({ name, body });
-  }
-  return aliases;
-}
-
-function unquoteAliasValue(value) {
-  if (value.length < 2) return value;
-  const quote = value[0];
-  const end = value[value.length - 1];
-  if ((quote === "'" || quote === '"') && end === quote) {
-    let body = value.slice(1, -1);
-    if (quote === "'") {
-      body = body.split("'\\''").join("'");
-    } else if (quote === '"') {
-      body = body.replace(/\\"/g, '"').replace(/\\\\/g, "\\");
+function getAliases(shellInfo, rcFiles) {
+  const files = rcFiles.length ? rcFiles : defaultRcFiles(shellInfo.name);
+  const found = new Map();
+  for (const file of files) {
+    if (!file) continue;
+    const content = safeReadFile(file);
+    if (!content) continue;
+    const aliases = parseAliasesFromContent(content, shellInfo.name);
+    for (const alias of aliases) {
+      if (!alias.name) continue;
+      if (found.has(alias.name)) found.delete(alias.name);
+      found.set(alias.name, alias);
     }
-    return body;
   }
-  return value;
+  return Array.from(found.values());
+}
+
+function parseAliasesFromContent(content, shellName) {
+  const lines = splitLogicalLines(content);
+  const aliases = [];
+  for (const line of lines) {
+    const stripped = stripInlineComment(line).trim();
+    if (!stripped) continue;
+    if (!/^alias\b/.test(stripped)) continue;
+    if (shellName === "fish") {
+      aliases.push(...parseFishAliasLine(stripped));
+    } else {
+      aliases.push(...parseShellAliasLine(stripped));
+    }
+  }
+  return aliases;
+}
+
+function splitLogicalLines(content) {
+  const lines = content.split(/\r?\n/);
+  const out = [];
+  let current = "";
+  for (const line of lines) {
+    const trimmed = line.replace(/\s+$/, "");
+    if (trimmed.endsWith("\\") && !trimmed.endsWith("\\\\")) {
+      current += trimmed.slice(0, -1);
+      continue;
+    }
+    current += line;
+    out.push(current);
+    current = "";
+  }
+  if (current) out.push(current);
+  return out;
+}
+
+function stripInlineComment(line) {
+  let out = "";
+  let inSingle = false;
+  let inDouble = false;
+  let escape = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (escape) {
+      out += ch;
+      escape = false;
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      out += ch;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '"') inDouble = false;
+      if (ch === "\\") {
+        escape = true;
+        out += ch;
+        continue;
+      }
+      out += ch;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      out += ch;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      out += ch;
+      continue;
+    }
+    if (ch === "\\") {
+      escape = true;
+      out += ch;
+      continue;
+    }
+    if (ch === "#") break;
+    out += ch;
+  }
+  return out;
+}
+
+function tokenizeShell(line) {
+  const tokens = [];
+  let current = "";
+  let inSingle = false;
+  let inDouble = false;
+  let escape = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (escape) {
+      current += ch;
+      escape = false;
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'") {
+        inSingle = false;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '"') {
+        inDouble = false;
+        continue;
+      }
+      if (ch === "\\") {
+        escape = true;
+        continue;
+      }
+      current += ch;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      continue;
+    }
+    if (ch === "\\") {
+      escape = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (current) {
+        tokens.push(current);
+        current = "";
+      }
+      continue;
+    }
+    current += ch;
+  }
+  if (current) tokens.push(current);
+  return tokens;
+}
+
+function parseShellAliasLine(line) {
+  const tokens = tokenizeShell(line);
+  if (tokens.length < 2 || tokens[0] !== "alias") return [];
+  const aliases = [];
+  for (let i = 1; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (token.startsWith("-")) continue;
+    const eq = token.indexOf("=");
+    if (eq === -1) continue;
+    const name = token.slice(0, eq).trim();
+    const body = token.slice(eq + 1);
+    if (!name) continue;
+    aliases.push({ name, body });
+  }
+  return aliases;
+}
+
+function parseFishAliasLine(line) {
+  const tokens = tokenizeShell(line);
+  if (tokens.length < 3 || tokens[0] !== "alias") return [];
+  const name = tokens[1];
+  const body = tokens.slice(2).join(" ");
+  if (!name) return [];
+  return [{ name, body }];
 }
 
 function filterAliases(aliases, include, exclude) {

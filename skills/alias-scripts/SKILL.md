@@ -1,18 +1,18 @@
 ---
 name: alias-scripts
-description: Export shell aliases into executable scripts so non-interactive shells and agents can use them, with backups and restore.
+description: Export rc file aliases into executable scripts so non-interactive shells and agents can use them, with backups and restore.
 ---
 
 # Alias Scripts skill
 
-- Purpose: turn shell aliases into real executables on PATH for non-interactive shells and agents
+- Purpose: turn rc file aliases into real executables on PATH for non-interactive shells and agents
 - Best use: when aliases do not work in non-interactive shells and you want script equivalents
 - Repo: `~/dev/repos/alias-scripts`
 - Install deps (bun): `bun install`
 - Generate scripts: `bun run alias-scripts -- generate`
 - Output dir: default `~/.local/bin` (use `--out <dir>` to change)
-- List aliases: `bun run alias-scripts -- list`
-- Report shell + PATH + conflicts: `bun run alias-scripts -- report`
+- List aliases (rc file only): `bun run alias-scripts -- list`
+- Report shell + PATH + conflicts (rc aliases only): `bun run alias-scripts -- report`
 - Backups: `bun run alias-scripts -- backups`
 - Restore latest: `bun run alias-scripts -- restore`
 - Restore by id: `bun run alias-scripts -- restore --id <backup-id>`
